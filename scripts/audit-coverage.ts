@@ -1,0 +1,75 @@
+import type { AuditAction } from "../lib/audit/registry";
+
+// Reviewed entrypoints, not a claim that static inspection proves behavior.
+// The referenced PostgreSQL suites verify the transactions and privacy boundaries.
+type Coverage = { routes: readonly string[]; scripts?: readonly string[]; writers: readonly string[];
+  actions: readonly AuditAction[]; tests: readonly string[]; note: string };
+export const AUDIT_COVERAGE = [
+  { routes: ["POST /api/admin/users", "PATCH /api/admin/users/[id]", "POST /api/admin/users/[id]/status",
+      "POST /api/admin/users/ownership-transfer", "PATCH /api/admin/users/[id]/email", "PATCH /api/auth/profile"],
+    scripts: ["scripts/bootstrap-admin.mjs", "scripts/promote-owner.mjs"],
+    writers: ["lib/auth/account-audit.ts", "lib/audit/write.ts", "scripts/account-audit.mjs"],
+    actions: ["ACCOUNT_CREATED", "ROLE_CHANGED", "DISPLAY_NAME_CHANGED", "ACCOUNT_DEACTIVATED", "ACCOUNT_REACTIVATED",
+      "OWNERSHIP_TRANSFERRED", "OWNER_PROMOTED", "AUTH_BAN_SYNCHRONIZED", "SECURITY_ACTION_DENIED", "PASSWORD_AUTHENTICATION"],
+    tests: ["lib/auth/user-management.integration.test.ts", "scripts/account-cli.integration.test.ts"],
+    note: "Profile/event atomicity; provider sync is separate; retired managed-email endpoint records denial." },
+  { routes: ["POST /api/auth/login", "POST /api/auth/verify-code", "POST /api/auth/resend-code",
+      "POST /api/auth/cancel-login", "POST /api/auth/logout"],
+    writers: ["lib/auth/login-actions.ts", "lib/auth/login-audit.ts", "app/api/auth/logout/route.ts"],
+    actions: ["PASSWORD_AUTHENTICATION", "LOGIN_COMPLETED", "LOGIN_CODE_SENT", "LOGIN_CODE_VERIFIED",
+      "LOGIN_VERIFICATION_LOCKED", "LOGIN_SESSION_FAILED", "LOGIN_CANCELLED", "LOGOUT_COMPLETED"],
+    tests: ["lib/auth/login-actions.integration.test.ts"],
+    note: "Completed login follows cookies/verification/audit commit; security revocation survives audit outages." },
+  { routes: ["POST /api/auth/forgot-password", "POST /api/auth/reset-password", "PATCH /api/auth/password",
+      "PATCH /api/auth/email", "GET /auth/callback", "GET /auth/disabled", "POST /api/admin/provider-operations/[id]/recover"],
+    writers: ["lib/auth/provider-operations.ts", "lib/auth/credential-operations.ts", "scripts/provider-operations.mjs"],
+    actions: ["PASSWORD_AUTHENTICATION", "SECURITY_ACTION_DENIED", "ACCOUNT_SESSIONS_INVALIDATED", "SESSION_REVOKED"],
+    tests: ["lib/auth/credential-flows.integration.test.ts", "lib/auth/provider-operations.integration.test.ts",
+      "lib/auth/provider-capture.integration.test.ts", "app/auth/callback/route.test.ts"],
+    note: "Requests/results and Owner uncertainty review append to the operation journal; canonical completion comes from provider capture, never HTTP acknowledgment." },
+  { routes: ["POST /api/materials", "PUT /api/materials/[id]", "PATCH /api/materials/[id]",
+      "DELETE /api/materials/[id]", "POST /api/materials/[id]/stock-adjustments"],
+    scripts: ["scripts/import-pricelist.ts"],
+    writers: ["lib/catalog/mutation.ts", "lib/catalog/audit.ts", "scripts/catalog-import.ts"],
+    actions: ["MATERIAL_CREATED", "MATERIAL_UPDATED", "MATERIAL_DELETED", "MATERIAL_ARCHIVED", "MATERIAL_RESTORED",
+      "STOCK_ADJUSTED", "CATALOG_IMPORTED", "SECURITY_ACTION_DENIED"],
+    tests: ["lib/catalog/inventory-audit.integration.test.ts"],
+    note: "Locked snapshots; direct stock replacement and fulfillment clearing included; unchanged import rows stay quiet." },
+  { routes: ["POST /api/quotation-drafts", "PUT /api/quotation-drafts/[id]", "DELETE /api/quotation-drafts/[id]",
+      "POST /api/quotation-drafts/[id]/issue", "POST /api/quotations", "PUT /api/quotations/[id]",
+      "POST /api/quotations/[id]/archive", "POST /api/quotations/[id]/restore", "POST /api/quotations/[id]/customer-events", "DELETE /api/quotations/[id]/revision"],
+    writers: ["lib/quotations/mutation.ts", "lib/quotations/issue-draft.ts", "lib/quotations/reason.ts", "lib/quotations/customer-events.ts", "app/api/quotations/[id]/revision/route.ts"],
+    actions: ["QUOTATION_DRAFT_CREATED", "QUOTATION_DRAFT_UPDATED", "QUOTATION_DRAFT_DELETED", "QUOTATION_ISSUED",
+      "QUOTATION_UPDATED", "QUOTATION_APPROVED", "QUOTATION_REJECTED", "QUOTATION_APPROVAL_REVOKED",
+      "QUOTATION_REOPENED", "QUOTATION_ARCHIVED", "QUOTATION_RESTORED", "QUOTATION_CUSTOMER_EVENT", "SECURITY_ACTION_DENIED"],
+    tests: ["lib/quotations/quotation-audit.integration.test.ts", "lib/quotations/customer-events.integration.test.ts"],
+    note: "Customer decisions append genuine event history; legacy status actions remain readable compatibility contracts. Revision cancellation atomically records draft deletion or proposal archival while retaining the original acceptance. Draft creation includes removal; local autosave/calculation/PDF generation are excluded." },
+  { routes: ["POST /api/sales", "POST /api/sales/[id]/payments", "POST /api/sales/[id]/void"],
+    writers: ["lib/sales/process-checkout.ts", "lib/sales/process-payment.ts", "lib/sales/process-void.ts"],
+    actions: ["SALE_CHECKED_OUT", "SALE_PAYMENT_RECORDED", "SALE_VOIDED", "SECURITY_ACTION_DENIED"],
+    tests: ["lib/sales/sales-audit.integration.test.ts"],
+    note: "Stock, payment and quotation effects belong to their sale event; existing keyed retries are quiet." },
+  { routes: ["PUT /api/admin/business-settings"],
+    writers: ["lib/business-settings/server.ts", "lib/auth/security-audit.ts"],
+    actions: ["BUSINESS_SETTINGS_UPDATED", "SECURITY_ACTION_DENIED"],
+    tests: ["lib/business-settings/settings.integration.test.ts"],
+    note: "Administrator recheck and version lock; settings and before/after audit commit together; audit failures roll back saves and issued document snapshots remain immutable." },
+  { routes: ["GET /api/materials/export", "GET /api/sales/export", "GET /api/analytics/export", "GET /api/quotations/export", "GET /api/audit-logs/export"],
+    writers: ["lib/audit/exports.ts"],
+    actions: ["INVENTORY_CSV_GENERATED", "SALES_CSV_GENERATED", "QUOTATIONS_CSV_GENERATED", "AUDIT_CSV_GENERATED", "SECURITY_ACTION_DENIED"],
+    tests: ["lib/audit/exports.integration.test.ts"],
+    note: "Audit persistence precedes CSV serving; Analytics uses one repeatable-read snapshot for selected/previous performance and all-date open invoices; selected audit data excludes its own export event; audit export is personal security." },
+  { routes: [], writers: ["prisma/migrations/20261002120000_capture_supabase_auth_events/migration.sql"],
+    actions: ["PASSWORD_CHANGED", "RECOVERY_REQUESTED", "EMAIL_CHANGED", "CREDENTIAL_STORAGE_CHANGED",
+      "AUTH_ACCOUNT_CREATED", "AUTH_ACCOUNT_DELETED", "AUTH_ACCOUNT_BAN_CHANGED", "ACCOUNT_SESSIONS_INVALIDATED", "SESSION_REVOKED"],
+    tests: ["lib/auth/provider-capture.integration.test.ts"],
+    note: "Protected SQL projection/replay and profile/session triggers cover direct provider changes. Hosted behavior remains a release blocker." },
+] as const satisfies readonly Coverage[];
+
+export const AUDIT_EXCLUSIONS = {
+  "POST /api/estimator/calculate": "Read-only calculation; durable quotation saves are covered separately.",
+  "PATCH /api/account/preferences": "Validated presentation/workflow preferences for the authenticated provider user only; no business records, credentials, roles, or permissions change. Own-account isolation and input boundaries are tested in app/api/account/preferences/route.test.ts.",
+} as const;
+export const COMPATIBILITY_ONLY_ACTIONS: readonly AuditAction[] = ["PASSWORD_RESET", "EMAIL_CHANGE_REQUESTED"];
+// These two registry contracts preserve prior records/inserts. New requests use
+// the journal; emitting another canonical route event would duplicate evidence.

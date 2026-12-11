@@ -1,0 +1,556 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../lib/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  // Note: NO 'url' property here. Prisma 7 reads it from prisma.config.ts
+}
+
+enum UserRole {
+  OWNER
+  ADMIN
+  EMPLOYEE
+}
+
+enum FulfillmentMode {
+  STOCKED
+  MADE_TO_ORDER
+}
+
+enum MaterialAvailability {
+  AVAILABLE
+  UNAVAILABLE
+}
+
+enum RoofLengthMode {
+  HORIZONTAL_RUN
+  SLOPE_LENGTH
+}
+
+enum SaleFulfillment {
+  PICKUP
+  DELIVERY
+}
+
+enum SaleStatus {
+  COMPLETED
+  VOIDED
+}
+
+model UserProfile {
+  userId          String   @id @db.Uuid
+  displayName     String?
+  role            UserRole @default(EMPLOYEE)
+  isActive        Boolean  @default(true)
+  authSyncPending Boolean  @default(false)
+  authVersion     Int      @default(0)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  createdSales           Sale[]             @relation("SaleCreatedBy")
+  voidedSales            Sale[]             @relation("SaleVoidedBy")
+  recordedPayments       SalePayment[]      @relation("SalePaymentRecordedBy")
+  createdQuotationDrafts QuotationDraft[]   @relation("QuotationDraftCreatedBy")
+  updatedQuotationDrafts QuotationDraft[]   @relation("QuotationDraftUpdatedBy")
+  archivedQuotations     Quotation[]        @relation("QuotationArchivedBy")
+  quotationCustomerEvents QuotationCustomerEvent[]
+  accountChanges         AccountChangeLog[] @relation("AccountChangeTarget")
+  loginSessions          LoginSession[]
+  loginVerificationLimit LoginVerificationLimit?
+
+  @@index([role])
+  @@index([isActive, role])
+}
+
+enum LoginSessionPurpose {
+  LOGIN
+  RECOVERY
+}
+
+model LoginSession {
+  id                 String              @id @default(cuid())
+  userId             String              @db.Uuid
+  user               UserProfile         @relation(fields: [userId], references: [userId], onDelete: Cascade)
+  supabaseSessionId  String              @db.Uuid
+  tokenHash          String              @unique @db.Char(64)
+  purpose            LoginSessionPurpose @default(LOGIN)
+  authVersion        Int
+  role               UserRole
+  email              String              @db.VarChar(254)
+  rememberMe         Boolean             @default(false)
+  destination        String              @default("/") @db.VarChar(2048)
+  passwordVerifiedAt DateTime?
+  verifiedAt         DateTime?
+  challengeExpiresAt DateTime?
+  codeSentAt         DateTime?
+  codeSendAttempts   Int                  @default(0)
+  expiresAt          DateTime
+  revokedAt          DateTime?
+  createdAt          DateTime            @default(now())
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+}
+
+model LoginVerificationLimit {
+  userId              String      @id @db.Uuid
+  user                UserProfile @relation(fields: [userId], references: [userId], onDelete: Cascade)
+  failureWindowStart  DateTime    @default(now())
+  failures            Int         @default(0)
+  lastSendAttemptAt   DateTime?
+  cooldownUntil       DateTime?
+  sendAttemptTimes    DateTime[]  @default([])
+}
+
+// Keyed by a hash of normalized email, including unknown addresses, so the
+// password response never discloses whether an account exists.
+model LoginPasswordLimit {
+  emailHash          String     @id @db.Char(64)
+  failureTimes       DateTime[] @default([])
+  cooldownUntil      DateTime?
+  updatedAt          DateTime  @updatedAt
+}
+
+enum AuditCategory {
+  BUSINESS
+  SECURITY
+}
+
+enum AuditGroup {
+  ACCOUNTS_PERMISSIONS
+  SIGN_IN_VERIFICATION
+  INVENTORY
+  QUOTATIONS
+  SALES
+  EXPORTS
+  SETTINGS
+}
+
+// One business operates this installation. Do not accept a settings ID from clients.
+model BusinessSettings {
+  id                  Int      @id @default(1)
+  legalName           String   @db.VarChar(200)
+  tradeName           String   @db.VarChar(200)
+  tagline             String   @db.VarChar(200)
+  addressLines        String[]
+  phone               String   @db.VarChar(50)
+  email               String   @db.VarChar(254)
+  taxId               String   @db.VarChar(50)
+  logoDataUrl         String?
+  quotationTerms      String[]
+  paymentInstructions String
+  receiptFooter       String
+  operatingDefaults   Json?
+  version             Int      @default(0)
+  updatedAt           DateTime @updatedAt
+}
+
+enum AuditOutcome {
+  SUCCESS
+  FAILED
+  BLOCKED
+  UNKNOWN
+}
+
+enum AuditActorType {
+  USER
+  UNAUTHENTICATED
+  SYSTEM
+}
+
+enum AuditSource {
+  APP
+  CLI
+  DATABASE
+  SUPABASE
+  REPLAY
+}
+
+model AccountChangeLog {
+  id           String       @id @default(cuid())
+  actorId      String       @db.VarChar(128)
+  targetUserId String?      @db.Uuid
+  action       String       @db.VarChar(64)
+  before       Json?
+  after        Json?
+  createdAt    DateTime     @default(now())
+  target       UserProfile? @relation("AccountChangeTarget", fields: [targetUserId], references: [userId], onDelete: Restrict)
+
+  // Version 0 is the unchanged legacy contract. Version 1 inserts are validated
+  // by the shared module and database trigger; snapshots never join live labels.
+  eventVersion    Int            @default(0)
+  category        AuditCategory?
+  group           AuditGroup?
+  outcome         AuditOutcome?
+  actorType       AuditActorType?
+  actorName       String?        @db.VarChar(100)
+  actorRole       UserRole?
+  subjectId       String?        @db.Uuid
+  subjectName     String?        @db.VarChar(100)
+  subjectRole     UserRole?
+  targetType      String?        @db.VarChar(32)
+  targetId        String?        @db.VarChar(128)
+  targetReference String?        @db.VarChar(128)
+  targetName      String?        @db.VarChar(200)
+  details         Json?
+  correlationId   String?        @db.Uuid
+  source          AuditSource?
+  eventKey        String?        @unique @db.VarChar(200)
+
+  @@index([actorId, createdAt])
+  @@index([targetUserId, createdAt])
+  @@index([createdAt, id])
+  @@index([category, group, createdAt, id])
+  @@index([action, createdAt])
+  @@index([subjectId, createdAt])
+  @@index([correlationId])
+  @@map("AccountChangeLog")
+}
+
+enum ProviderOperationAction {
+  RECOVERY_REQUEST
+  PASSWORD_CHANGE
+  PASSWORD_RESET
+  EMAIL_CHANGE_REQUEST
+}
+
+enum ProviderOperationObservationKind {
+  DISPATCH_STARTED
+  PROVIDER_ACKNOWLEDGED
+  PROVIDER_REJECTED
+  OUTCOME_UNKNOWN
+  INTERRUPTION_REVIEWED
+}
+
+enum ProviderOperationReason {
+  PROVIDER_REJECTED
+  THROTTLED
+  PROVIDER_UNAVAILABLE
+  TIMEOUT
+  UNRECOGNIZED_RESPONSE
+  INTERRUPTED
+}
+
+// Immutable, secret-free intent. No account FK: snapshots survive removal.
+// Provider responses are observations, never canonical completed changes.
+model ProviderOperation {
+  id          String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  action      ProviderOperationAction
+  actorType   AuditActorType
+  actorId     String                  @db.VarChar(128)
+  actorName   String?                 @db.VarChar(100)
+  actorRole   UserRole?
+  subjectId   String?                 @db.Uuid
+  subjectName String?                 @db.VarChar(100)
+  subjectRole UserRole?
+  context     Json
+  source      AuditSource
+  createdAt   DateTime                @default(now())
+
+  observations ProviderOperationObservation[]
+
+  @@index([createdAt, id])
+  @@index([subjectId, createdAt])
+}
+
+// Append-only. A partial unique index also permits only one HTTP result per
+// operation; an interruption review can precede a late, observed response.
+model ProviderOperationObservation {
+  id           String                           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  operationId  String                           @db.Uuid
+  operation    ProviderOperation                @relation(fields: [operationId], references: [id], onDelete: Restrict)
+  kind         ProviderOperationObservationKind
+  reasonCode   ProviderOperationReason?
+  reviewerId   String?                          @db.Uuid
+  reviewerName String?                          @db.VarChar(100)
+  reviewerRole UserRole?
+  createdAt    DateTime                         @default(now())
+
+  @@unique([operationId, kind])
+  @@index([operationId, createdAt, id])
+}
+
+enum ProviderReferenceSource {
+  AUTH_AUDIT_ENTRY
+  AUTH_USER_CHANGE
+}
+
+enum ProviderReferenceCapture {
+  PROVIDER_TRANSACTION
+  ADMIN_REPLAY
+}
+
+// Privileged provider provenance. The runtime cannot insert references or use
+// account/time proximity as attribution proof.
+model ProviderTransactionReference {
+  id                    String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  source                ProviderReferenceSource
+  sourceId              String                   @db.Uuid
+  capture               ProviderReferenceCapture @default(PROVIDER_TRANSACTION)
+  captureTransactionId  String                   @default(dbgenerated("(pg_current_xact_id())::text")) @db.VarChar(20)
+  providerTransactionId String?                  @db.VarChar(20)
+  createdAt             DateTime                 @default(now())
+
+  capturedEvent ProviderCapturedEvent?
+
+  @@unique([source, sourceId])
+  @@index([providerTransactionId])
+}
+
+// Closed, secret-free event snapshots for native projection and explicit replay.
+// Credential fallbacks wait for the provider transaction's deferred exit gate.
+model ProviderCapturedEvent {
+  referenceId String                       @id @db.Uuid
+  reference   ProviderTransactionReference @relation(fields: [referenceId], references: [id], onDelete: Restrict)
+  event       Json
+  createdAt   DateTime                     @default(now())
+}
+
+// ==========================================
+// INVENTORY MANAGEMENT MODULE (IMS)
+// ==========================================
+model Material {
+  minimumSaleQuantity Int?
+  maximumSaleQuantity Int?
+  id                String @id @default(cuid())
+  name              String
+  pricePerMeter     Float // Unit price (per meter, piece, or box)
+  effectiveCoverage Float? // Roof-sheet coverage only; unused catalog items stay null
+  wasteFactor       Float  @default(1.10)
+
+  // New IMS Fields
+  sku                     String?              @unique // Barcode/Stock keeping unit for quick POS lookup
+  stockQuantity           Float                @default(0.0) // Float handles custom cut lengths or strict piece totals
+  reorderLevel            Float                @default(10.0) // Below this number triggers a "Low Stock" badge in IMS
+  unitType                String               @default("METER") // METER, PIECE, or BOX
+  category                String               @default("ROOFING") // ROOFING, ACCESSORIES, HARDWARE, INSULATION, STRUCTURAL, SPANDREL
+  canSellDirectly         Boolean              @default(false)
+  fulfillmentMode         FulfillmentMode      @default(STOCKED)
+  allowedColors           String[]             @default([])
+  availability            MaterialAvailability @default(AVAILABLE)
+  profile                 String?
+  widthMm                 Float?
+  thicknessMm             Float?
+  materialType            String?
+  finish                  String?
+  stockLengthMm           Int?
+  overlapMm               Int?
+  minimumReusableOffcutMm Int?
+  mouldingUsableLengthMm  Int?
+  ffdEligible             Boolean              @default(false)
+
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  quotationItems QuotationItem[]
+  saleItems      SaleItem[] // Linked to retail cash transactions
+
+  @@index([availability])
+  @@index([availability, ffdEligible])
+}
+
+// ==========================================
+// PARAMETRIC ESTIMATOR MODULE
+// ==========================================
+model QuotationDraft {
+  id              String       @id @default(cuid())
+  clientName      String       @default("")
+  payload         Json
+  createdByUserId String?      @db.Uuid
+  createdBy       UserProfile? @relation("QuotationDraftCreatedBy", fields: [createdByUserId], references: [userId], onDelete: SetNull)
+  updatedByUserId String?      @db.Uuid
+  updatedBy       UserProfile? @relation("QuotationDraftUpdatedBy", fields: [updatedByUserId], references: [userId], onDelete: SetNull)
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+  revisionOfId    String?
+  revisionNote    String?
+  revisionOf      Quotation? @relation(fields: [revisionOfId], references: [id], onDelete: Restrict)
+
+  @@index([createdAt])
+  @@index([updatedAt])
+  @@index([createdByUserId])
+  @@index([updatedByUserId])
+}
+
+model Quotation {
+  id          String @id @default(cuid())
+  clientName  String
+  clientPhone String? @db.VarChar(11)
+  totalAmount Float  @default(0)
+  status      String @default("Pending") // Pending, Approved, Rejected, Converted to Sale
+  validUntil           DateTime?
+  paymentTermsSnapshot Json?
+  customerPresentedAt DateTime?
+  effectiveAcceptanceId String? @unique
+  effectiveAcceptance QuotationCustomerEvent? @relation("EffectiveAcceptance", fields: [effectiveAcceptanceId], references: [id], onDelete: Restrict)
+  customerEvents QuotationCustomerEvent[] @relation("QuotationCustomerHistory")
+  revisionOfId String?
+  revisionOf Quotation? @relation("QuotationRevisions", fields: [revisionOfId], references: [id], onDelete: Restrict)
+  revisions Quotation[] @relation("QuotationRevisions")
+  revisionDrafts QuotationDraft[]
+  supersededById String? @unique
+  supersededBy Quotation? @relation("QuotationReplacement", fields: [supersededById], references: [id], onDelete: Restrict)
+  replaces Quotation? @relation("QuotationReplacement")
+
+  // --- PARAMETRIC DIMENSIONS ---
+  roofLength          Float           @default(0)
+  roofWidth           Float           @default(0)
+  pitchDegrees        Float           @default(15)
+  gutterRun           Float           @default(0)
+  roofLengthMode      RoofLengthMode?
+  calculationSnapshot Json?
+  documentSnapshot    Json?
+
+  archivedAt       DateTime?
+  archivedByUserId String?      @db.Uuid
+  archivedBy       UserProfile? @relation("QuotationArchivedBy", fields: [archivedByUserId], references: [userId], onDelete: SetNull)
+  archiveReason    String?
+
+  items     QuotationItem[]
+  sale      Sale?
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
+
+  @@index([archivedAt])
+  @@index([status, archivedAt])
+  @@index([archivedByUserId])
+}
+
+// Actual customer events are append-only. Recording does not imply payment.
+model QuotationCustomerEvent {
+  minimumQuantitySnapshot Json?
+  id String @id @default(cuid())
+  sequence Int @unique @default(autoincrement())
+  quotationId String
+  quotation Quotation @relation("QuotationCustomerHistory", fields: [quotationId], references: [id], onDelete: Restrict)
+  effectiveFor Quotation? @relation("EffectiveAcceptance")
+  quotationVersion DateTime
+  type String
+  happenedAt DateTime
+  recordedAt DateTime @default(now())
+  recordedByUserId String @db.Uuid
+  recordedBy UserProfile @relation(fields: [recordedByUserId], references: [userId], onDelete: Restrict)
+  staffName String?
+  staffRole String
+  customerName String?
+  method String?
+  reference String?
+  reason String?
+  relatedQuotationId String?
+  relatedDraftId String?
+  requestId String
+  requestDigest String @db.Char(64)
+  @@unique([quotationId, requestId])
+  @@index([quotationId, sequence])
+}
+
+model QuotationItem {
+  minimumSaleQuantitySnapshot Int?
+  maximumSaleQuantitySnapshot Int?
+  fulfillmentModeSnapshot FulfillmentMode?
+  roofSheetSnapshot Json?
+  panelRequirementSnapshot Json?
+  commercialSourceSnapshot Json?
+  id                String  @id @default(cuid())
+  quotationId       String
+  materialId        String
+  quantity          Float
+  subtotal          Float
+  unitPriceSnapshot Float?
+  unitTypeSnapshot  String?
+  selectedColor     String?
+
+  quotation Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+  material  Material  @relation(fields: [materialId], references: [id])
+}
+
+// ==========================================
+// POINT OF SALE MODULE (POS)
+// ==========================================
+model Sale {
+  id            String          @id @default(cuid())
+  invoiceNumber String          @unique // Unique visible counter string for billing records (e.g. INV-2026-0001)
+  customerName  String          @default("Walk-in Customer")
+  customerPhone String?         @db.VarChar(30)
+  paymentTermsSnapshot Json?
+  checkoutKey String?           @unique @db.VarChar(128)
+  checkoutFingerprint String?   @db.Char(64)
+  totalAmount   Float           @default(0)
+  paymentMethod String          @default("CASH") // CASH, GCASH, BANK_TRANSFER
+  amountPaid    Float           @default(0)
+  changeDue     Float           @default(0)
+  paymentDueAt  DateTime?
+  fulfillment   SaleFulfillment @default(PICKUP)
+  deliveryFee   Float           @default(0)
+  status        SaleStatus      @default(COMPLETED)
+  documentSnapshot Json?
+
+  createdByUserId String?      @db.Uuid
+  createdBy       UserProfile? @relation("SaleCreatedBy", fields: [createdByUserId], references: [userId], onDelete: SetNull)
+
+  voidedAt       DateTime?
+  voidedByUserId String?      @db.Uuid
+  voidedBy       UserProfile? @relation("SaleVoidedBy", fields: [voidedByUserId], references: [userId], onDelete: SetNull)
+  voidReason     String?
+
+  quotationId String?    @unique
+  quotation   Quotation? @relation(fields: [quotationId], references: [id], onDelete: Restrict)
+
+  items     SaleItem[]
+  payments  SalePayment[]
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+
+  @@index([createdAt])
+  @@index([status, createdAt])
+  @@index([paymentMethod, createdAt])
+  @@index([fulfillment, createdAt])
+  @@index([createdByUserId])
+}
+
+model SaleItem {
+  roofSheetSnapshot Json?
+  panelRequirementSnapshot Json?
+  commercialSourceSnapshot Json?
+  id               String  @id @default(cuid())
+  saleId           String
+  materialId       String
+  quantity         Float // Number of pieces or linear meters purchased
+  priceSold        Float // Critical historical snapshot: tracking price drops/increases safely over time
+  subtotal         Float
+  selectedColor    String? // Color chosen at POS buyout for grouped catalog families
+  nameSnapshot     String
+  skuSnapshot      String?
+  unitTypeSnapshot String
+  fulfillmentModeSnapshot FulfillmentMode?
+
+  sale     Sale     @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  material Material @relation(fields: [materialId], references: [id])
+}
+
+model SalePayment {
+  id             String   @id @default(cuid())
+  saleId         String
+  sale           Sale     @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  paymentNumber  String   @unique
+  sequence       Int
+  paymentMethod  String
+  amountApplied  Float
+  amountTendered Float
+  changeDue      Float
+  paidAt         DateTime
+  idempotencyKey String?  @unique
+
+  recordedByUserId String?      @db.Uuid
+  recordedBy       UserProfile? @relation("SalePaymentRecordedBy", fields: [recordedByUserId], references: [userId], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([saleId, sequence])
+  @@index([saleId, paidAt])
+  @@index([paidAt])
+  @@index([paymentMethod, paidAt])
+  @@index([recordedByUserId])
+}

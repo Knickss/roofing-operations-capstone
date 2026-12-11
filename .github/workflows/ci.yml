@@ -1,0 +1,205 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# Independent workers run together instead of adding their durations. Keep a
+# minute for the final required check; GitHub runner queueing is outside this budget.
+jobs:
+  quality:
+    name: Quality and production build
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      DATABASE_URL: postgresql://user:pass@localhost:5432/ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.15.0"
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - name: Validate Prisma schema
+        run: npx prisma validate
+      - name: TypeScript check
+        run: npx tsc --noEmit
+      - name: Build
+        run: npm run build
+
+  regression:
+    name: Full database regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ci"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      AUDIT_REQUIRE_DATABASE_TESTS: "true"
+      AUTH_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci
+      OWNER_REVIEW_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci
+      AUDIT_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci
+      AUDIT_READ_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci
+      PROVIDER_OPERATION_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci
+      PROVIDER_CAPTURE_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci
+      CREDENTIAL_FLOW_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci
+      INVENTORY_AUDIT_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci
+      QUOTATION_AUDIT_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci
+      SALES_AUDIT_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci
+      EXPORT_AUDIT_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci
+      BUSINESS_SETTINGS_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci
+      AUDIT_CLI_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci_audit_cli
+      PANEL_CATALOG_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/roofing_panel_catalog_review_00000001
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.15.0"
+          cache: npm
+      - run: npm ci
+      - name: Prepare and migrate the clean application, CLI and panel databases
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h 127.0.0.1 -U postgres -d ci -c 'CREATE DATABASE ci_audit_cli'
+          psql -h 127.0.0.1 -U postgres -d ci -c 'CREATE DATABASE roofing_panel_catalog_review_00000001'
+          for database in ci ci_audit_cli roofing_panel_catalog_review_00000001; do
+            export DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/$database"
+            AUTH_TEST_DATABASE_URL="$DATABASE_URL" node scripts/setup-auth-test-database.mjs
+            DIRECT_URL="$DATABASE_URL" npx prisma migrate deploy
+          done
+      - name: Full regression with every PostgreSQL suite required
+        # Preserve suite isolation and append-only history within the shared database.
+        run: npm test -- --no-file-parallelism
+
+  upgrades:
+    name: Migration upgrades
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ci"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.15.0"
+          cache: npm
+      - run: npm ci
+      - name: Create separate empty upgrade databases
+        env:
+          PGPASSWORD: postgres
+        run: |
+          for database in ci_audit_upgrade ci_moulding_length_upgrade ci_roof_sheet_upgrade ci_panel_item_upgrade ci_direct_pos_upgrade roofing_quotation_review_04000004 roofing_quotation_review_05000002 roofing_quotation_review_07000001; do
+            psql -h 127.0.0.1 -U postgres -d ci -c "CREATE DATABASE $database"
+          done
+      - name: Verify migration upgrade with existing account history
+        env:
+          AUDIT_UPGRADE_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci_audit_upgrade
+        run: node scripts/verify-audit-upgrade.mjs
+      - name: Verify configurable moulding upgrade preserves issued documents
+        env:
+          MOULDING_UPGRADE_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci_moulding_length_upgrade
+        run: node scripts/verify-moulding-length-upgrade.mjs
+      - name: Verify roof-sheet upgrade with existing quotations and sales
+        env:
+          ROOF_SHEET_UPGRADE_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci_roof_sheet_upgrade
+        run: node scripts/verify-roof-sheet-upgrade.mjs
+      - name: Verify panel-item upgrade with existing quotations, sales and drafts
+        env:
+          PANEL_ITEM_UPGRADE_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci_panel_item_upgrade
+        run: node scripts/verify-panel-item-upgrade.mjs
+      - name: Verify direct POS upgrade with existing invoices and audit history
+        env:
+          DIRECT_POS_UPGRADE_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ci_direct_pos_upgrade
+        run: node scripts/verify-direct-pos-upgrade.mjs
+      - name: Verify quotation customer-event upgrade preserves historical sales
+        env:
+          QUOTATION_CUSTOMER_UPGRADE_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/roofing_quotation_review_04000004
+        run: node scripts/verify-quotation-customer-upgrade.mjs
+
+      - name: Verify piece/box minimum upgrade preserves accepted orders and history
+        env:
+          SALE_MINIMUM_UPGRADE_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/roofing_quotation_review_05000002
+        run: node scripts/verify-sale-minimum-upgrade.mjs
+
+      - name: Verify piece/box maximum upgrade preserves signed agreements and history
+        env:
+          SALE_MAXIMUM_UPGRADE_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/roofing_quotation_review_07000001
+        run: node scripts/verify-sale-maximum-upgrade.mjs
+
+  native-auth:
+    name: Native Auth and mail verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.15.0"
+          cache: npm
+      - run: npm ci
+      - name: Start isolated native Auth and local mail fixture
+        id: native_auth_fixture
+        run: docker compose -f scripts/audit-native/compose.yml up -d --wait --wait-timeout 120
+      - name: Verify native Auth logging, email flows and HTTP rollback
+        # The verifier requires the evidence JSON and writes the same sanitized
+        # report to logs and GITHUB_STEP_SUMMARY, without an artifact-service upload.
+        run: |
+          node scripts/verify-native-auth-audit.mts --prepare
+          node scripts/verify-native-auth-audit.mts --verify
+      - name: Stop isolated native fixture without deleting audit history
+        if: always() && steps.native_auth_fixture.outcome != 'skipped'
+        timeout-minutes: 1
+        run: docker compose -f scripts/audit-native/compose.yml stop
+
+  # Keep the original required check name. It must fail if any worker fails,
+  # times out, is cancelled or is skipped; a fast green quality job is insufficient.
+  check:
+    if: ${{ always() }}
+    needs: [quality, regression, upgrades, native-auth]
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Require every verification job to pass
+        env:
+          CI_JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          node --input-type=module <<'NODE'
+          const jobs = JSON.parse(process.env.CI_JOB_RESULTS);
+          const failed = Object.entries(jobs).filter(([, job]) => job.result !== 'success');
+          for (const [name, job] of Object.entries(jobs)) console.log(`${name}: ${job.result}`);
+          if (failed.length) process.exit(1);
+          NODE
